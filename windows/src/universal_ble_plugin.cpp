@@ -275,7 +275,8 @@ UniversalBlePlugin::Disconnect(const std::string &device_id) {
   const auto it = connected_devices_.find(device_address);
   if (it != connected_devices_.end()) {
     it->second->device.Close();
-    DisposeServices(it->second);
+    CleanConnection(device_address);
+    NotifyConnectionChanged(device_address, false, std::nullopt);
   } else {
     ui_thread_handler_.Post([device_id] {
       callback_channel->OnConnectionChanged(device_id, false, nullptr,
@@ -1200,6 +1201,7 @@ fire_and_forget UniversalBlePlugin::ConnectAsync(uint64_t bluetooth_address) {
         device.ConnectionStatusChanged(
             {this,
              &UniversalBlePlugin::BluetoothLeDeviceConnectionStatusChanged});
+    CleanConnection(bluetooth_address);
     auto device_agent = std::make_unique<BluetoothDeviceAgent>(
         device, connection_status_changed_token, gatt_map);
     auto pair = std::make_pair(bluetooth_address, std::move(device_agent));
