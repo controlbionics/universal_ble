@@ -7,12 +7,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <future>
 #include <iomanip>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 
 #include "enum_parser.h"
 #include "generated/universal_ble.g.h"
@@ -39,11 +42,36 @@ static std::unique_ptr<UniversalBleCallbackChannel> callback_channel;
 std::unique_ptr<UniversalBlePeripheralCallback> peripheral_callback_channel_;
 
 namespace {
+constexpr auto kSystemDeviceSuppressionAfterDisconnect = std::chrono::seconds(5);
+std::mutex recently_disconnected_devices_mutex;
+std::unordered_map<uint64_t, std::chrono::steady_clock::time_point>
+    recently_disconnected_devices;
+
 std::string to_lower_case(std::string value) {
   std::transform(
       value.begin(), value.end(), value.begin(),
       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   return value;
+}
+
+void MarkRecentlyDisconnected(uint64_t bluetooth_address) {
+  const std::lock_guard<std::mutex> lock(recently_disconnected_devices_mutex);
+  recently_disconnected_devices[bluetooth_address] =
+      std::chrono::steady_clock::now();
+}
+
+bool ShouldSuppressSystemDevice(uint64_t bluetooth_address) {
+  const auto now = std::chrono::steady_clock::now();
+  const std::lock_guard<std::mutex> lock(recently_disconnected_devices_mutex);
+  const auto it = recently_disconnected_devices.find(bluetooth_address);
+  if (it == recently_disconnected_devices.end()) {
+    return false;
+  }
+  if (now - it->second < kSystemDeviceSuppressionAfterDisconnect) {
+    return true;
+  }
+  recently_disconnected_devices.erase(it);
+  return false;
 }
 } // namespace
 
@@ -272,6 +300,7 @@ UniversalBlePlugin::Connect(const std::string &device_id,
 std::optional<FlutterError>
 UniversalBlePlugin::Disconnect(const std::string &device_id) {
   auto device_address = str_to_mac_address(device_id);
+  MarkRecentlyDisconnected(device_address);
   const auto it = connected_devices_.find(device_address);
   if (it != connected_devices_.end()) {
     it->second->device.Close();
@@ -1357,34 +1386,50 @@ fire_and_forget UniversalBlePlugin::GetSystemDevicesAsync(
         co_await DeviceInformation::FindAllAsync(selector);
     auto results = flutter::EncodableList();
     for (auto &&device_info : devices) {
+      BluetoothLEDevice device{nullptr};
       try {
-        BluetoothLEDevice device =
-            co_await BluetoothLEDevice::FromIdAsync(device_info.Id());
-        auto device_id = mac_address_to_str(device.BluetoothAddress());
+        device = co_await BluetoothLEDevice::FromIdAsync(device_info.Id());
+        const auto bluetooth_address = device.BluetoothAddress();
+        auto device_id = mac_address_to_str(bluetooth_address);
+        if (ShouldSuppressSystemDevice(bluetooth_address)) {
+          device.Close();
+          continue;
+        }
+        bool include_device = true;
         // Filter by services
         if (!with_services.empty()) {
           auto service_result =
               co_await device.GetGattServicesAsync(BluetoothCacheMode::Cached);
           if (service_result.Status() == GattCommunicationStatus::Success) {
-            bool has_service = false;
+            include_device = false;
             for (auto service : service_result.Services()) {
               std::string service_uuid = to_uuidstr(service.Uuid());
               if (std::find(with_services.begin(), with_services.end(),
                             service_uuid) != with_services.end()) {
-                has_service = true;
-                break;
+                include_device = true;
+              }
+              try {
+                service.Close();
+              } catch (...) {
               }
             }
-            if (!has_service)
-              continue;
           }
         }
         // Add to results, if pass all filters
-        auto universal_scan_result = UniversalBleScanResult(device_id);
-        universal_scan_result.set_name(to_string(device_info.Name()));
-        universal_scan_result.set_is_paired(device_info.Pairing().IsPaired());
-        results.push_back(flutter::CustomEncodableValue(universal_scan_result));
+        if (include_device) {
+          auto universal_scan_result = UniversalBleScanResult(device_id);
+          universal_scan_result.set_name(to_string(device_info.Name()));
+          universal_scan_result.set_is_paired(device_info.Pairing().IsPaired());
+          results.push_back(flutter::CustomEncodableValue(universal_scan_result));
+        }
+        device.Close();
       } catch (...) {
+        if (device) {
+          try {
+            device.Close();
+          } catch (...) {
+          }
+        }
       }
     }
     result(results);
